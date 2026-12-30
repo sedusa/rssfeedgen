@@ -1,5 +1,9 @@
 """Build Ribbonwire's newest-first RSS feed for the Telegram channel publisher."""
+import logging
 import re
+import time
+from http.client import IncompleteRead
+from urllib.error import HTTPError, URLError
 from datetime import datetime
 from email.utils import format_datetime
 from pathlib import Path
@@ -23,10 +27,27 @@ def https(url):
     return url if parts.scheme == "https" and parts.hostname and not parts.username else ""
 
 
-def read_page(url):
+def fetch_page(url):
     req = Request(url, headers={"User-Agent": "Ribbonwire RSS/1.0"})
-    with urlopen(req, timeout=30) as response:
-        page = BeautifulSoup(response.read(), "html.parser")
+    for attempt in range(1, 4):
+        logging.info("Fetching %r (attempt %d/3)", url, attempt)
+        try:
+            with urlopen(req, timeout=30) as response:
+                return response.read()
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead) as exc:
+            if isinstance(exc, HTTPError):
+                exc.close()
+                if exc.code not in (408, 429, 500, 502, 503, 504):
+                    raise
+            if attempt == 3:
+                raise
+            delay = 2 ** attempt
+            logging.warning("Fetch failed for %r: %r. Retrying in %ds", url, exc, delay)
+            time.sleep(delay)
+
+
+def read_page(url):
+    page = BeautifulSoup(fetch_page(url), "html.parser")
     cards = page.select(".article-card")
     if not cards:
         raise ValueError("No GiftFeed cards found")
@@ -52,9 +73,11 @@ def read_page(url):
         if photo and (src := https(photo.get("src") or photo.get("data-src"))):
             ET.SubElement(item, f"{{{MEDIA}}}thumbnail", url=src)
         items.append(item)
-    nxt = next((a for a in page.select("a[href]") if a.get_text(strip=True).startswith("Next")),None)
+    nxt = next((a for a in page.select(".pagination a.page-btn[href]") if a.get_text(strip=True).startswith("Next")),None)
     next_url = urljoin(BASE,nxt["href"]) if nxt else ""
-    if next_url and urlsplit(next_url).netloc != "giftfeed.fyi":
+    logging.info("Parsed %d stories from %r", len(items), url)
+    if next_url and (urlsplit(next_url).scheme != "https" or urlsplit(next_url).netloc != "giftfeed.fyi"):
+        logging.error("Rejected pagination URL %.300r on page %r", next_url, url)
         raise ValueError("Unexpected pagination URL")
     return items,next_url
 
@@ -87,4 +110,5 @@ def main():
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     main()
